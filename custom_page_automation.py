@@ -1,4 +1,5 @@
 import re
+import random
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
 # ============================================================
@@ -8,19 +9,35 @@ from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 PROFILE = r"C:\ChromeAutomationProfile"
 
 START_URL = (
-    "https://www.naukri.com/python-automation-jobs?k=python%20automation&nignbevent_src=jobsearchDeskGNB"
+"https://www.naukri.com/myapply/saveApply?strJobsarr=[301126034251]&applytype=single&resId=205099044&ApplyMode=1&id=218603622&src=h&logstr=--drecomm_apply-1-F-0-1--17961043658402545--drecomm_apply&applySrc=drecomm_apply&multiApplyResp=%7B%22301126034251%22%3A200%7D&jobTitle=Job%20Opportunity%20For%20Java%20Developer%20With%20Maplelabs%20%28A%20Unit%20Of%20Xoriant%29"
 )
 
-MAX_JOBS      = 20
+MAX_JOBS      = 200
 CLICK_WAIT    = 1500
 POPUP_TIMEOUT = 6000
-SIDEBAR_WAIT  = 8000
+TITLE_WAIT    = 8000
+SIDEBAR_WAIT  = 5000
+MANUAL_GRACE  = 120000   # total time to wait on a chatbot job (ms). 0 = immediate
 
-YEARS_OF_EXPERIENCE = "3"
-DOB                 = "01/01/1998"
+AUTO_ANSWER   = True     # set False for watch-only mode
 
-# Job cards on the recommended page
 JOB_CARD_SELECTOR = "article.jobTuple[data-job-id]"
+
+# Chatbot selectors
+CHATBOT_OVERLAY_SELECTOR  = "div.chatbot_Overlay.show"
+CHATBOT_QUESTION_SELECTOR = "li.botItem.chatbot_ListItem div.botMsg span"
+CHATBOT_INPUT_SELECTOR    = "div.textArea[contenteditable='true']"
+
+RADIO_CONTAINER_SELECTOR  = "div.singleselect-radiobutton-container"
+RADIO_YES_SELECTOR        = "div.singleselect-radiobutton-container input[type='radio'][value='Yes']"
+RADIO_YES_LABEL_SELECTOR  = "div.singleselect-radiobutton-container label[for='Yes']"
+
+MULTI_CONTAINER_SELECTOR  = "div.multicheckboxes-container"
+MULTI_CHECKBOX_SELECTOR   = "div.multicheckboxes-container input[type='checkbox']"
+
+SEND_MSG_SELECTOR = "div.sendMsg"
+
+ANSWER_POOL = ["3"]
 
 
 # ============================================================
@@ -40,107 +57,285 @@ def safe_close(pg, label=""):
         pass
 
 
-# ============================================================
-# FILL APPLY SIDEBAR
-# ============================================================
-
-def fill_apply_sidebar(job_page):
+def title_is_confirmation(job_page) -> bool:
+    """Read document.title via evaluate — immune to navigation races."""
     try:
-        job_page.wait_for_selector(
-            "div.drawer, div[class*='drawer'], div[class*='modal']",
-            timeout=SIDEBAR_WAIT,
-        )
-    except PWTimeout:
-        print("  → no sidebar (maybe already applied / one-click apply)")
+        return bool(job_page.evaluate(
+            "() => /apply\\s*confirmation/i.test(document.title)"
+        ))
+    except Exception:
         return False
 
-    # Experience
-    exp_done = False
-    for sel in [
-        "input[placeholder*='experience' i]",
-        "input[name*='experience' i]",
-        "input[id*='experience' i]",
-    ]:
-        loc = job_page.locator(sel)
-        if loc.count() > 0:
+
+def wait_until_confirmed_or(job_page, timeout_ms: int) -> bool:
+    """Poll document.title every ~300ms for up to timeout_ms."""
+    if timeout_ms <= 0:
+        return title_is_confirmation(job_page)
+    try:
+        job_page.wait_for_function(
+            """() => /apply\\s*confirmation/i.test(document.title)""",
+            timeout=timeout_ms,
+            polling=300,
+        )
+        return True
+    except PWTimeout:
+        return False
+
+
+def wait_for_title_change(job_page, old_title, timeout=TITLE_WAIT):
+    try:
+        job_page.wait_for_function(
+            "old => document.title !== old",
+            arg=old_title,
+            timeout=timeout,
+        )
+        return True
+    except PWTimeout:
+        return False
+
+
+def pick_answer(question_text: str) -> str:
+    q = question_text.lower()
+    if "year" in q or "experience" in q:
+        return random.choice(["3", "4", "5"])
+    return random.choice(ANSWER_POOL)
+
+
+# ============================================================
+# CHATBOT WIDGET HANDLERS
+# ============================================================
+
+def click_send_msg(job_page) -> bool:
+    """Click the chatbot's submit: <div class="sendMsg">Save</div>."""
+    try:
+        btns = job_page.locator(SEND_MSG_SELECTOR)
+        n = btns.count()
+        for i in range(n):
+            b = btns.nth(i)
             try:
-                loc.first.fill(YEARS_OF_EXPERIENCE)
-                exp_done = True
-                break
+                if b.is_visible():
+                    b.scroll_into_view_if_needed(timeout=1000)
+                    b.click()
+                    print("     → clicked div.sendMsg")
+                    return True
             except Exception:
                 continue
-    if not exp_done:
+    except Exception:
+        pass
+
+    try:
+        b = job_page.get_by_text(
+            re.compile(r"^\s*(save|send|submit|continue|done|ok)\s*$", re.I)
+        ).first
+        if b.count() > 0 and b.is_visible():
+            b.click()
+            print("     → clicked sendMsg by text")
+            return True
+    except Exception:
+        pass
+
+    try:
+        job_page.locator(CHATBOT_INPUT_SELECTOR).first.click()
+        job_page.keyboard.press("Enter")
+        print("     → pressed Enter as submit fallback")
+        return True
+    except Exception:
+        return False
+
+
+def answer_multicheckboxes_all(job_page) -> bool:
+    try:
+        if job_page.locator(MULTI_CONTAINER_SELECTOR).count() == 0:
+            return False
+    except Exception:
+        return False
+
+    boxes = job_page.locator(MULTI_CHECKBOX_SELECTOR)
+    total = boxes.count()
+    if total == 0:
+        return False
+
+    selected = 0
+    for idx in range(total):
+        box = boxes.nth(idx)
         try:
-            opt = job_page.get_by_text(
-                re.compile(rf"^{re.escape(YEARS_OF_EXPERIENCE)}\s*years?$", re.I)
-            )
-            if opt.count() > 0:
-                opt.first.click()
-                exp_done = True
+            if not box.is_checked():
+                try:
+                    box.click(force=True)
+                except Exception:
+                    box_id = box.get_attribute("id")
+                    if box_id:
+                        job_page.locator(
+                            f"div.multicheckboxes-container label[for='{box_id}']"
+                        ).first.click()
+                selected += 1
+        except Exception as e:
+            print(f"     → could not tick checkbox #{idx}: {e}")
+
+    print(f"     → checked {selected}/{total} option(s)")
+    job_page.wait_for_timeout(250)
+    return click_send_msg(job_page)
+
+
+def answer_radio_yes(job_page) -> bool:
+    try:
+        if job_page.locator(RADIO_CONTAINER_SELECTOR).count() == 0:
+            return False
+    except Exception:
+        return False
+
+    answered = False
+    try:
+        yes_input = job_page.locator(RADIO_YES_SELECTOR).first
+        if yes_input.count() > 0:
+            yes_input.click(force=True)
+            answered = True
+            print("     → selected 'Yes' (input)")
+    except Exception:
+        pass
+
+    if not answered:
+        try:
+            yes_label = job_page.locator(RADIO_YES_LABEL_SELECTOR).first
+            if yes_label.count() > 0:
+                yes_label.click()
+                answered = True
+                print("     → selected 'Yes' (label)")
         except Exception:
             pass
-    print(f"  → experience filled: {exp_done}")
 
-    # DOB
-    dob_done = False
-    for sel in [
-        "input[placeholder*='DOB' i]",
-        "input[placeholder*='date' i]",
-        "input[name*='dob' i]",
-        "input[id*='dob' i]",
-        "input[type='date']",
-    ]:
-        loc = job_page.locator(sel)
-        if loc.count() > 0:
-            try:
-                loc.first.fill(DOB)
-                dob_done = True
-                break
-            except Exception:
-                continue
-    print(f"  → DOB filled: {dob_done}")
+    if not answered:
+        return False
 
-    # Submit
-    submitted = False
-    for name in ["Submit", "Apply", "Save"]:
-        btn = job_page.get_by_role("button", name=name, exact=True)
-        if btn.count() > 0:
+    job_page.wait_for_timeout(250)
+    return click_send_msg(job_page)
+
+
+def auto_type_answer(job_page, question_text: str) -> bool:
+    try:
+        input_box = job_page.locator(CHATBOT_INPUT_SELECTOR).first
+        input_box.click()
+        input_box.fill("")
+    except Exception:
+        try:
+            input_box = job_page.locator(CHATBOT_INPUT_SELECTOR).first
+            input_box.click()
+            job_page.keyboard.press("Control+A")
+            job_page.keyboard.press("Delete")
+        except Exception:
+            return False
+
+    answer = pick_answer(question_text)
+    try:
+        job_page.keyboard.type(answer, delay=40)
+    except Exception:
+        return False
+    print(f"     → typed: {answer!r}")
+    return click_send_msg(job_page)
+
+
+# ============================================================
+# CHATBOT SIDEBAR HANDLER
+# Returns True if the sidebar was present (chatbot flow).
+# The decisive signal is 'Apply Confirmation' in document.title.
+# ============================================================
+
+def handle_chatbot_sidebar(job_page, job_number) -> bool:
+    try:
+        job_page.wait_for_selector(CHATBOT_OVERLAY_SELECTOR, timeout=SIDEBAR_WAIT)
+    except PWTimeout:
+        print(f"[{job_number}] no chatbot sidebar")
+        return False
+
+    print(f"[{job_number}] chatbot sidebar detected — watching title")
+
+    last_handled_q = None
+    poll_ms = 400
+    overall_deadline = job_page.evaluate("() => Date.now()") + MANUAL_GRACE
+
+    while True:
+        if title_is_confirmation(job_page):
+            t = job_page.evaluate("() => document.title")
+            print(f"[{job_number}] ✅ CONFIRMED — title now {t!r}")
+            return True
+
+        # Overlay gone? Give one last title window, then exit.
+        try:
+            if job_page.locator(CHATBOT_OVERLAY_SELECTOR).count() == 0:
+                if wait_until_confirmed_or(job_page, 1500):
+                    print(f"[{job_number}] ✅ confirmed after overlay closed")
+                    return True
+                print(f"[{job_number}] overlay closed, no confirmation — stop")
+                return True
+        except Exception:
+            pass
+
+        # Best-effort auto-answer of each *new* question exactly once
+        if AUTO_ANSWER:
             try:
-                click(job_page, btn.first)
-                submitted = True
-                print(f"  → clicked '{name}'")
-                break
+                qs = job_page.locator(CHATBOT_QUESTION_SELECTOR)
+                if qs.count() > 0:
+                    q_text = qs.nth(qs.count() - 1).inner_text().strip()
+                    if q_text and q_text != last_handled_q:
+                        print(f"[{job_number}] auto-answering: {q_text!r}")
+                        if answer_multicheckboxes_all(job_page):
+                            pass
+                        elif answer_radio_yes(job_page):
+                            pass
+                        else:
+                            auto_type_answer(job_page, q_text)
+                        last_handled_q = q_text
             except Exception:
-                continue
-    if not submitted:
-        print("  → no submit button found")
-    return submitted
+                pass
+
+        # Deadline guard
+        if MANUAL_GRACE > 0:
+            try:
+                now = job_page.evaluate("() => Date.now()")
+                if now >= overall_deadline:
+                    print(f"[{job_number}] grace deadline reached — closing")
+                    return True
+            except Exception:
+                pass
+
+        job_page.wait_for_timeout(poll_ms)
 
 
 # ============================================================
 # APPLY ON THE OPENED JOB PAGE
+# Returns True when 'Apply Confirmation' was detected.
 # ============================================================
 
-def apply_to_job(job_page, job_number):
+def apply_to_job(job_page, job_number) -> bool:
     try:
         job_page.wait_for_load_state("domcontentloaded")
-        print(f"[{job_number}] URL: {job_page.url}")
+        old_title = job_page.title()
+        print(f"[{job_number}] URL   : {job_page.url}")
+        print(f"[{job_number}] Title : {old_title}")
 
-        # Naukri shows "Apply" / "Apply on company site" / "Already applied"
         apply_btn = job_page.get_by_role("button", name="Apply", exact=True)
         if apply_btn.count() == 0:
-            if job_page.get_by_text(re.compile("already applied", re.I)).count() > 0:
-                print(f"[{job_number}] already applied — skip")
-            else:
-                print(f"[{job_number}] Apply button not found")
-            return
+            print(f"[{job_number}] Apply button not found — skip")
+            return False
 
         click(job_page, apply_btn)
         print(f"[{job_number}] Apply clicked")
-        fill_apply_sidebar(job_page)
+
+        # Chatbot path
+        if handle_chatbot_sidebar(job_page, job_number):
+            return title_is_confirmation(job_page)
+
+        # One-click path
+        if wait_until_confirmed_or(job_page, TITLE_WAIT):
+            print(f"[{job_number}] title → {job_page.title()!r}")
+            return True
+        if wait_for_title_change(job_page, old_title):
+            print(f"[{job_number}] title changed → {job_page.title()!r}")
+        return False
 
     except Exception as e:
         print(f"[{job_number}] error: {e}")
+        return False
 
 
 # ============================================================
@@ -148,11 +343,6 @@ def apply_to_job(job_page, job_number):
 # ============================================================
 
 def open_job(main_page, card_locator):
-    """
-    Click inside the job card (on the title area — safer than the whole card,
-    since 'save' button also lives in the card and would intercept the click).
-    """
-    # Click the title paragraph inside the card — that's the clickable target
     title_el = card_locator.locator("p.title").first
     try:
         with main_page.expect_popup(timeout=POPUP_TIMEOUT) as popup_info:
@@ -180,13 +370,11 @@ with sync_playwright() as p:
 
     page = context.pages[0] if context.pages else context.new_page()
 
-    # ---- Open your URL ---------------------------------------
     page.goto(START_URL, wait_until="domcontentloaded")
     page.wait_for_timeout(3000)
     print("Landing URL:", page.url)
-    print("Title:", page.title())
+    print("Title      :", page.title())
 
-    # ---- Wait for recommended cards --------------------------
     try:
         page.wait_for_selector(JOB_CARD_SELECTOR, timeout=15000)
     except PWTimeout:
@@ -198,7 +386,6 @@ with sync_playwright() as p:
     jobs_to_process = min(total, MAX_JOBS)
     print(f"Cards found: {total} | Processing: {jobs_to_process}")
 
-    # ---- Loop through jobs -----------------------------------
     for i in range(jobs_to_process):
         job_page = None
         was_popup = False
@@ -207,21 +394,22 @@ with sync_playwright() as p:
             print(f"JOB {i + 1}/{jobs_to_process}")
             print("=" * 60)
 
-            # Re-fetch list every iteration (DOM may be re-rendered)
             card = page.locator(JOB_CARD_SELECTOR).nth(i)
-
-            # Pull readable info straight from your HTML structure
-            job_id = card.get_attribute("data-job-id")
-            title  = card.locator("p.title").inner_text().strip()
+            job_id  = card.get_attribute("data-job-id")
+            title   = card.locator("p.title").inner_text().strip()
             company = card.locator(".companyInfo span").first.inner_text().strip()
             print(f"Job ID : {job_id}")
             print(f"Title  : {title}")
             print(f"Company: {company}")
 
             job_page, was_popup = open_job(page, card)
-            print("Opened :", job_page.url)
+            applied = apply_to_job(job_page, i + 1)
 
-            apply_to_job(job_page, i + 1)
+            # 🔑 Close the tab immediately when confirmed (popup case)
+            if applied and was_popup and job_page:
+                print("  → applied; closing tab now")
+                safe_close(job_page, "job tab (applied)")
+                job_page = None
 
         except Exception as e:
             print(f"Error on job {i + 1}: {e}")
